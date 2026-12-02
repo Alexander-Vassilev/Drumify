@@ -569,8 +569,23 @@ private:
     */
     void startDragExport (SaveComponent::Zone zone);
 
-    /** Scratch folder holding files handed to the host by drag-and-drop. */
+    /** Folder holding files handed to the host by drag-and-drop. A host is
+        given a path rather than the audio, and most reference that path instead
+        of copying, so these have to outlive the session that made them - which
+        rules out the temp directory, where macOS deletes anything untouched for
+        a few days.
+    */
     juce::File getDragExportFolder() const;
+
+    /** Deletes this plugin's own drag exports once they are older than
+        dragExportKeepDays. Age-based because a project saved weeks ago still
+        points at whatever it was given, and name-checked because the folder is
+        somewhere the user can see and put their own files.
+    */
+    void pruneOldDragExports() const;
+
+    /** How long a dragged export is kept before it is treated as abandoned. */
+    static constexpr int dragExportKeepDays = 30;
 
     /** Slides the main controls out to one side and a page in from the other,
         or back again. The about page comes in from the left, settings from the

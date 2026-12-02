@@ -13,6 +13,9 @@ Builds/
 cmake-build-*/
 out/
 Data/
+Packaging/out/
+Packaging/stage/
+Packaging/.build.lock
 
 ############################
 # Visual Studio
@@ -64,3 +67,4 @@ DerivedData/
 ############################
 *.log
 .cache/
+Packaging/.build.lock

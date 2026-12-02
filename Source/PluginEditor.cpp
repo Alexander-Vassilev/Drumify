@@ -1688,11 +1688,9 @@ HackBrownAudioProcessorEditor::HackBrownAudioProcessorEditor (HackBrownAudioProc
 
     saveButtons.onZoneDragged = [this] (SaveComponent::Zone z) { startDragExport (z); };
 
-    // Scratch files from previous sessions are only safe to remove now: a host
-    // that referenced rather than copied one still needed it after the drop.
-    if (auto folder = getDragExportFolder(); folder.isDirectory())
-        for (const auto& stale : folder.findChildFiles (juce::File::findFiles, false))
-            stale.deleteFile();
+    // Only long-abandoned exports go: wiping the folder on every editor open
+    // broke the clips of every project saved before this one.
+    pruneOldDragExports();
 
     // Refresh re-runs the classifier as well as the render, so a loop that was
     // analysed before the Prefer sliders moved comes back relabelled.
@@ -2426,8 +2424,35 @@ void HackBrownAudioProcessorEditor::saveAudioToDisk()
 
 juce::File HackBrownAudioProcessorEditor::getDragExportFolder() const
 {
-    return juce::File::getSpecialLocation (juce::File::tempDirectory)
-             .getChildFile ("Drumify Drags");
+    return juce::File::getSpecialLocation (juce::File::userMusicDirectory)
+             .getChildFile ("Drumify");
+}
+
+void HackBrownAudioProcessorEditor::pruneOldDragExports() const
+{
+    const auto folder = getDragExportFolder();
+
+    if (! folder.isDirectory())
+        return;
+
+    const auto cutoff = juce::Time::getCurrentTime()
+                          - juce::RelativeTime::days (dragExportKeepDays);
+
+    for (const auto& candidate : folder.findChildFiles (juce::File::findFiles, false))
+    {
+        // Anything this plugin did not write is left alone: the user can see
+        // this folder and may well keep their own files in it.
+        if (! candidate.getFileName().startsWith ("Drumify "))
+            continue;
+
+        const auto extension = candidate.getFileExtension().toLowerCase();
+
+        if (extension != ".wav" && extension != ".mid")
+            continue;
+
+        if (candidate.getLastModificationTime() < cutoff)
+            candidate.deleteFile();
+    }
 }
 
 void HackBrownAudioProcessorEditor::startDragExport (SaveComponent::Zone zone)
@@ -2461,9 +2486,9 @@ void HackBrownAudioProcessorEditor::startDragExport (SaveComponent::Zone zone)
     if (! wroteOk)
         return;
 
-    // Copy, never move - the host may only reference the file, and these are
-    // swept on the next editor launch rather than after the drop, because the
-    // drag ending says nothing about whether the host still needs it.
+    // Copy, never move - the host may only reference the file, and the drag
+    // ending says nothing about whether it still needs it. Cleanup is left to
+    // pruneOldDragExports, which goes by age for that reason.
     juce::DragAndDropContainer::performExternalDragDropOfFiles (
         { destination.getFullPathName() }, false, this);
 }
