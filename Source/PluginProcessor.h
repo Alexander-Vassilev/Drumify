@@ -375,6 +375,15 @@ private:
     /** Sets the onset detector's absolute threshold from `sensitivity`. */
     void applySensitivity();
 
+    /** Fills analysisInput with `monoSource` brought to analysisSampleRateHz.
+
+        `numSamples` of mono audio at `sourceRate`. Message thread only: it
+        resamples, so it allocates. Anything past the buffer's cap is dropped,
+        as it is for the capture itself.
+    */
+    void installAnalysisInput (const juce::AudioBuffer<float>& monoSource,
+                               int numSamples, double sourceRate);
+
     /** Moves a take read from the plugin's state into capturedInput, once that
         has been sized. setStateInformation can run either side of
         prepareToPlay, so this is called from both and does nothing twice.
@@ -485,14 +494,53 @@ private:
     juce::AudioBuffer<float> capturedInput;
     std::atomic<int> capturedInputLength { 0 };
 
+    /** The rate every onset and every feature is measured at, whatever the
+        session is running at.
+
+        The detector's window and hop are fixed counts of samples, so at the
+        session's rate they stood for a different stretch of time in every
+        session - 46.4 ms at 44.1 kHz, 42.7 at 48, 21.3 at 96 - and every
+        threshold tuned by ear against the first of those meant something else
+        in the other two. Nothing could be scaled to fix it either: the
+        transform only takes powers of two, so no order gives the same duration
+        at 44.1 and 48. Fixing the rate the analysis runs at is what makes the
+        window, the hop, the tuned sample counts and the classifier's fitted
+        distributions all mean one thing again.
+
+        This is the rate the classifier was fitted at, so it is the one the
+        analysis is brought to rather than an arbitrary choice.
+    */
+    static constexpr double analysisSampleRateHz = 44100.0;
+
     /** The same take, mono, exactly as the detector has always been fed it:
         channel 0 of a live take, and the averaged channels of an uploaded
         loop. capturedInput now keeps the original's channels for playback and
         for the bed, so this holds the analysis signal separately rather than
         letting a re-analysis see a different signal from the first pass.
-        Written in step with capturedInput, so capturedInputLength covers both.
+        Held at analysisSampleRateHz rather than at the session's rate, so the
+        detector and the classifier see the same signal in every session. It
+        therefore has its own length: capturedInput covers the same audio in a
+        different number of samples.
     */
     juce::AudioBuffer<float> analysisInput;
+    std::atomic<int> analysisInputLength { 0 };
+
+    /** Analysis samples to output samples.
+
+        Onsets and hit lengths are counted at analysisSampleRateHz; capturedInput,
+        the render and everything the user hears are at the session's rate. This
+        is the factor between the two, and 1 when the session is at 44.1 kHz.
+    */
+    double analysisToOutput() const noexcept
+    {
+        return currentSampleRate > 0.0 ? currentSampleRate / analysisSampleRateHz : 1.0;
+    }
+
+    /** `analysisSamples` as a count of output samples. */
+    int toOutputSamples (int analysisSamples) const noexcept
+    {
+        return (int) std::llround ((double) analysisSamples * analysisToOutput());
+    }
 
     /** How many channels the capture, the preview and the render carry.
 

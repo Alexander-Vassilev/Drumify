@@ -439,9 +439,29 @@ void HackBrownAudioProcessor::reanalyseCapturedInput()
     if (recordingEnabled.load())
         return;
 
-    const int length = juce::jmin (capturedInputLength.load(), analysisInput.getNumSamples());
+    const int captured = juce::jmin (capturedInputLength.load(), capturedInput.getNumSamples());
 
-    if (length <= 0 || analysisInput.getNumChannels() == 0)
+    if (captured <= 0 || capturedInput.getNumChannels() == 0)
+        return;
+
+    // Taken from the capture rather than read where it stands. A live take is
+    // written straight into capturedInput at the session's rate, because the
+    // audio thread cannot resample, so this is the only place it reaches the
+    // analysis rate; an uploaded loop is simply built the same way twice.
+    {
+        juce::AudioBuffer<float> mono (1, captured);
+        mono.clear();
+
+        for (int channel = 0; channel < capturedInput.getNumChannels(); ++channel)
+            mono.addFrom (0, 0, capturedInput, channel, 0, captured,
+                          1.0f / (float) capturedInput.getNumChannels());
+
+        installAnalysisInput (mono, captured, currentSampleRate);
+    }
+
+    const int length = analysisInputLength.load();
+
+    if (length <= 0)
         return;
 
     isPlaybackOn.store (false);
@@ -568,7 +588,6 @@ void HackBrownAudioProcessor::analyzeLoadedDrumLoop (const juce::AudioBuffer<flo
         monoBuffer.addFrom (0, 0, loopBuffer, channel, 0, totalSamples,
                             1.0f / static_cast<float> (numChannels));
 
-    const float* totalInputData = monoBuffer.getReadPointer (0);
 
     // This is the "original input" for an uploaded loop, so keep it for the
     // preview the same way recordAudio keeps a live take. The file's own
@@ -579,19 +598,20 @@ void HackBrownAudioProcessor::analyzeLoadedDrumLoop (const juce::AudioBuffer<flo
         const int toKeep = juce::jmin (totalSamples, capturedInput.getNumSamples());
 
         if (toKeep > 0)
-        {
             for (int channel = 0; channel < capturedInput.getNumChannels(); ++channel)
                 capturedInput.copyFrom (channel, 0, loopBuffer,
                                         juce::jmin (channel, numChannels - 1), 0, toKeep);
 
-            // The detector keeps the mono sum it has always analysed.
-            analysisInput.copyFrom (0, 0, monoBuffer, 0, 0, toKeep);
-        }
-
         capturedInputLength.store (toKeep);
     }
 
-    runDetection (totalInputData, totalSamples);
+    // The detector gets the same audio at the analysis rate. loopBuffer is
+    // already at the session's rate, so this is the one conversion between the
+    // two - and the reason every onset the detection below produces is counted
+    // in analysis samples rather than in the session's.
+    installAnalysisInput (monoBuffer, totalSamples, currentSampleRate);
+
+    runDetection (analysisInput.getReadPointer (0), analysisInputLength.load());
     reconstructLoopFromHits();
     DBG ("Drum loop analysis finished!");
 }
@@ -766,9 +786,10 @@ void HackBrownAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
     inputProcessor.hitClassifier.fft.reset();
 
     // The ODF weights its bins by the frequency each one stands for, and that
-    // mapping is the rate divided by the FFT size - so it has to be built again
-    // whenever the rate moves.
-    complexOnsetDetector.setupBinWeights (sampleRate);
+    // mapping is the rate divided by the FFT size. Built for the analysis rate,
+    // not the session's: the detector is only ever fed audio at that rate now,
+    // so the mapping is the same in every session.
+    complexOnsetDetector.setupBinWeights (analysisSampleRateHz);
     
     juce::dsp::ProcessSpec spec;
     spec.maximumBlockSize = samplesPerBlock;
@@ -797,7 +818,12 @@ void HackBrownAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
 
     // Hands classifyHit its sample rate and takes every buffer it needs, so the
     // per-hit work it does on the audio thread never reaches the allocator.
-    inputProcessor.prepare (sampleRate);
+    //
+    // The analysis rate, not the session's. Everything prepare() scales to the
+    // rate - the minimum onset and hit lengths, the pre-roll cushion - was
+    // chosen by ear at 44.1 kHz, and the classifier's distributions were fitted
+    // there, so handing it that rate leaves every one of them exactly as tuned.
+    inputProcessor.prepare (analysisSampleRateHz);
 
     // Mixing a block down to mono needs somewhere to put it, and recordAudio
     // runs on the audio thread. Sized generously: a host that hands over more
@@ -808,9 +834,14 @@ void HackBrownAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
     // Allocated here, on the message thread, so recordAudio never has to.
     capturedInput.setSize(renderChannels, juce::jmax(1, (int)(maxCapturedInputSeconds * sampleRate)));
     capturedInput.clear();
-    analysisInput.setSize(1, capturedInput.getNumSamples());
+
+    // Sized at the analysis rate, which is the one it holds. Sized to match
+    // capturedInput, as this did, it would be short of the room a take needs
+    // whenever the session runs below 44.1 kHz.
+    analysisInput.setSize(1, juce::jmax(1, (int)(maxCapturedInputSeconds * analysisSampleRateHz)));
     analysisInput.clear();
     capturedInputLength.store(0);
+    analysisInputLength.store(0);
     wasRecording = false;
 
     // A take restored from the plugin's state has been waiting for the buffer
@@ -844,10 +875,11 @@ void HackBrownAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
 
     getLongestSampleLengthInSamples();
     
-    // The hits were found at the old rate, so every onset and length they hold
-    // counts in samples that are no longer the right size. Detecting the
-    // converted take again rebuilds all of it - hits, classes and the rendered
-    // loop - in the units the session now uses.
+    // Onsets are counted at the analysis rate, so a rate change no longer moves
+    // them and they would restore intact. The take itself was resampled twice
+    // to get here, though - into the session's rate and back out to the
+    // analysis rate - and the rendered loop was built against the old rate, so
+    // the detection is run again to rebuild both from what is actually there.
     if ((carriedTakeInstalled && rateChanged) || restoredTakeWasConverted)
     {
         restoredTakeWasConverted = false;
@@ -1072,8 +1104,10 @@ juce::AudioBuffer<float> HackBrownAudioProcessor::renderDrumLoopOffline(
         if (hit.buffer.getNumChannels() == 0)
             return false;
 
-        onset = hit.onsetSample;
-        length = juce::jmin (hit.hitLength, hit.buffer.getNumSamples());
+        // storedHits counts in analysis samples; capturedLength, and every
+        // span this is compared against, are in the session's.
+        onset = toOutputSamples (hit.onsetSample);
+        length = toOutputSamples (juce::jmin (hit.hitLength, hit.buffer.getNumSamples()));
 
         return length > 0 && capturedLength > 0;
     };
@@ -1160,7 +1194,8 @@ juce::AudioBuffer<float> HackBrownAudioProcessor::renderDrumLoopOffline(
                 continue;
 
             const auto& hit = inputProcessor.storedHits[(size_t) hitIndex];
-            const int length = juce::jmax (0, juce::jmin (hit.hitLength, hit.buffer.getNumSamples()));
+            const int length = toOutputSamples (juce::jmax (0, juce::jmin (hit.hitLength,
+                                                                           hit.buffer.getNumSamples())));
 
             const int start = juce::jlimit (0, outputNumSamples, eventStart[e]);
             const int end = juce::jlimit (start, outputNumSamples, eventStart[e] + length);
@@ -1236,9 +1271,19 @@ juce::AudioBuffer<float> HackBrownAudioProcessor::renderDrumLoopOffline(
                 continue;
 
             const auto& hit = inputProcessor.storedHits[(size_t) hitIndex];
-            int hitLength = juce::jmin (hit.hitLength, hit.buffer.getNumSamples());
 
-            if (hitLength <= 0 || hit.buffer.getNumChannels() == 0)
+            // storedHits holds this hit at the analysis rate, and it is about to
+            // be written into an output-rate buffer, so it is converted first.
+            // The length comes from the converted copy rather than being worked
+            // out from the original, so the two cannot disagree by a sample.
+            const int storedLength = juce::jmin (hit.hitLength, hit.buffer.getNumSamples());
+            const auto stored = storedLength > 0
+                              ? resampledCopy (hit.buffer, storedLength, analysisSampleRateHz, sampleRate)
+                              : juce::AudioBuffer<float>();
+
+            int hitLength = stored.getNumSamples();
+
+            if (hitLength <= 0 || stored.getNumChannels() == 0)
                 continue;
 
             // A replaced hit must meet its sample's transient cleanly, so kept
@@ -1275,7 +1320,7 @@ juce::AudioBuffer<float> HackBrownAudioProcessor::renderDrumLoopOffline(
             // holds the same audio with its channels intact and is indexed by
             // the same onset, so the hit is taken from there where it reaches,
             // and only falls back to the mono copy when it does not.
-            const int from = hit.onsetSample;
+            const int from = toOutputSamples (hit.onsetSample);
 
             // How much of this hit the recording still has. It used to be all
             // or nothing: a hit running past the end of what was kept fell back
@@ -1308,13 +1353,13 @@ juce::AudioBuffer<float> HackBrownAudioProcessor::renderDrumLoopOffline(
                 const int remaining = lead + hitLength - stereoSamples;
 
                 if (remaining > 0)
-                    copier.copyFrom (channel, stereoSamples, hit.buffer, 0,
+                    copier.copyFrom (channel, stereoSamples, stored, 0,
                                      juce::jmax (0, stereoSamples - lead), remaining);
             }
 
             if (tail > 0)
             {
-                const int tailFrom = hit.onsetSample + hitLength;
+                const int tailFrom = from + hitLength;
                 const int available = juce::jmax (0, juce::jmin (tail, capturedLength - tailFrom));
 
                 if (available > 0)
@@ -1582,13 +1627,12 @@ void HackBrownAudioProcessor::recordAudio(juce::AudioBuffer<float>& buffer) {
                 capturedInput.copyFrom(channel, written, buffer,
                                        juce::jmin(channel, totalNumInputChannels - 1), 0, toKeep);
 
-            // What is kept for a re-analysis is exactly what the detector just
-            // heard, so re-running it finds the same hits.
-            if (mixedToMono)
-                analysisInput.copyFrom(0, written, monoInputScratch, 0, 0, toKeep);
-            else
-                analysisInput.copyFrom(0, written, buffer, 0, 0, toKeep);
-
+            // analysisInput is not written here. It holds the analysis rate and
+            // this thread cannot resample into it, so the take is converted and
+            // re-detected once it ends - see the stop edge in processBlock. The
+            // detection running alongside this block is at the session's rate
+            // and only drives the monitored samples; the hit list the render
+            // uses is the one that pass produces.
             capturedInputLength.store(written + toKeep);
         }
     }
@@ -1738,6 +1782,14 @@ void HackBrownAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         // Nothing in reset() allocates, so it is safe here on the audio thread.
         reset();
     }
+
+    // The take has just ended. The hits found while it was arriving were found
+    // at the session's rate, against thresholds tuned at the analysis rate, so
+    // they stand only as what was monitored. Converting the take and running it
+    // through the detector again off this thread is what makes the loop the
+    // same loop in every session.
+    if (! recording && wasRecording)
+        triggerAsyncUpdate();
 
     wasRecording = recording;
 
@@ -1891,6 +1943,29 @@ namespace
     }
 }
 
+void HackBrownAudioProcessor::installAnalysisInput (const juce::AudioBuffer<float>& monoSource,
+                                                    int numSamples, double sourceRate)
+{
+    analysisInput.clear();
+    analysisInputLength.store (0);
+
+    const int available = juce::jmin (numSamples, monoSource.getNumSamples());
+
+    if (available <= 0 || monoSource.getNumChannels() <= 0)
+        return;
+
+    // A plain copy when the session is already at 44.1 kHz, which is what
+    // resampledCopy does with two rates that match.
+    const auto atAnalysisRate = resampledCopy (monoSource, available, sourceRate, analysisSampleRateHz);
+    const int length = juce::jmin (atAnalysisRate.getNumSamples(), analysisInput.getNumSamples());
+
+    if (length <= 0 || atAnalysisRate.getNumChannels() <= 0)
+        return;
+
+    analysisInput.copyFrom (0, 0, atAnalysisRate, 0, 0, length);
+    analysisInputLength.store (length);
+}
+
 bool HackBrownAudioProcessor::installCapturedInput (const juce::AudioBuffer<float>& source)
 {
     const int length = juce::jmin (source.getNumSamples(), capturedInput.getNumSamples());
@@ -1907,13 +1982,16 @@ bool HackBrownAudioProcessor::installCapturedInput (const juce::AudioBuffer<floa
     // Rebuilt by averaging, which is what an uploaded loop was analysed as and
     // what a mono take amounts to. A take recorded from a genuinely stereo
     // input and then restored is the one case this does not reproduce exactly.
-    analysisInput.clear();
-
-    const int analysisLength = juce::jmin (length, analysisInput.getNumSamples());
+    juce::AudioBuffer<float> mono (1, length);
+    mono.clear();
 
     for (int channel = 0; channel < source.getNumChannels(); ++channel)
-        analysisInput.addFrom (0, 0, source, channel, 0, analysisLength,
-                               1.0f / (float) source.getNumChannels());
+        mono.addFrom (0, 0, source, channel, 0, length,
+                      1.0f / (float) source.getNumChannels());
+
+    // source has already been brought to the session's rate, so this is where
+    // the analysis copy is taken from it.
+    installAnalysisInput (mono, length, currentSampleRate);
 
     capturedInputLength.store (length);
 
@@ -2186,7 +2264,11 @@ std::vector<ClassifiedHit> HackBrownAudioProcessor::getTimedHits() const
         // every time, which is inaudible on its own but adds up to several
         // milliseconds across a few bars - enough to show as notes sitting just
         // off the beat once the take is exported as MIDI.
-        const double quantizeUnitInSamples = (60.0 / effectiveQuantizeBpm()) * quantizeDivision * 4.0 * currentSampleRate;
+        // Against the analysis rate, because that is what classifiedHits counts
+        // in. Measured against the session's, the grid was a tempo out by the
+        // ratio between the two - a 48 kHz session snapped to 130.6 BPM when it
+        // was asked for 120.
+        const double quantizeUnitInSamples = (60.0 / effectiveQuantizeBpm()) * quantizeDivision * 4.0 * analysisSampleRateHz;
 
         // The int cast is on the ratio, not the product: at 1/8 and coarser it
         // is zero, which is what has always switched swing off there.
@@ -2223,7 +2305,7 @@ std::vector<ClassifiedHit> HackBrownAudioProcessor::getTimedHits() const
     std::stable_sort (timed.begin(), timed.end(),
                       [] (const ClassifiedHit& a, const ClassifiedHit& b) { return a.onsetSample < b.onsetSample; });
 
-    const int minSpacing = juce::roundToInt (minHitSpacingSeconds * currentSampleRate);
+    const int minSpacing = juce::roundToInt (minHitSpacingSeconds * analysisSampleRateHz);
     std::vector<ClassifiedHit> kept;
     kept.reserve (timed.size());
 
@@ -2242,18 +2324,23 @@ void HackBrownAudioProcessor::buildDrumBuffer() {
     float lastSize = 0;
     bool haveFirst = false;
 
+    // getTimedHits counts in analysis samples. The output length, where each
+    // hit lands in it and every index into capturedInput are all in the
+    // session's samples, so the two meet here and nowhere else below.
     for (auto processedHit : getTimedHits()) {
+        const int onset = toOutputSamples (processedHit.onsetSample);
+
         if (! haveFirst)
         {
-            firstSampleHit = processedHit.onsetSample;
+            firstSampleHit = onset;
             haveFirst = true;
         }
 
-        firstSampleHit = juce::jmin (firstSampleHit, processedHit.onsetSample);
-        lastSampleHit = juce::jmax (lastSampleHit, processedHit.onsetSample);
+        firstSampleHit = juce::jmin (firstSampleHit, onset);
+        lastSampleHit = juce::jmax (lastSampleHit, onset);
         lastSize = processedHit.durationSec;
         DBG("while adding processed hits, this is type: " << (int)processedHit.type);
-        events.push_back({ processedHit.onsetSample, (int)processedHit.type, processedHit.rms,
+        events.push_back({ onset, (int)processedHit.type, processedHit.rms,
                            processedHit.hitIndex });
     }
     
